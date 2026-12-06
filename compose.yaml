@@ -1,0 +1,37 @@
+name: lifedeck-local
+
+services:
+  app:
+    image: lifedeck:local
+    build:
+      context: .
+      args:
+        BUILD_DATE: ${BUILD_DATE:-local}
+        VCS_REF: ${VCS_REF:-local}
+        VERSION: ${VERSION:-local}
+    container_name: lifedeck-local-app
+    ports:
+      - "127.0.0.1:${LIFEDECK_PORT:-18080}:8080"
+    read_only: true
+    tmpfs:
+      - /data:size=4m,mode=0700,uid=10001,gid=10001
+      - /config:size=1m,mode=0700,uid=10001,gid=10001
+      - /tmp:size=4m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - lifedeck
+
+networks:
+  lifedeck:
+    name: lifedeck-local-network

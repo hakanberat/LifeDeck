@@ -1,0 +1,12 @@
+[Unit]
+Description=Monitor the verified LifeDeck container
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+Persistent=true
+Unit=lifedeck-health.service
+
+[Install]
+WantedBy=timers.target

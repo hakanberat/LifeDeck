@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="LifeDeck.csproj" />
+  <Project Path="LifeDeck.Tests/LifeDeck.Tests.csproj" />
+</Solution>

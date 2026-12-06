@@ -1,0 +1,398 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: lifedeck-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+
+jobs:
+  validate:
+    name: Build, unit tests and publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: |
+            packages.lock.json
+            LifeDeck.Tests/packages.lock.json
+
+      - name: Restore locked dependencies with NuGet audit gate
+        run: >-
+          dotnet restore LifeDeck.slnx --locked-mode
+          -p:NuGetAudit=true
+          -p:NuGetAuditMode=all
+          -p:NuGetAuditLevel=low
+          -p:TreatWarningsAsErrors=true
+
+      - name: Verify direct and transitive vulnerability report
+        shell: pwsh
+        run: |
+          ./scripts/audit-packages.ps1 `
+            -DotNetPath (Get-Command dotnet).Source `
+            -SolutionPath (Resolve-Path LifeDeck.slnx) `
+            -OutputPath TestResults/Runs/unit-ci/nuget-audit.json
+
+      - name: Build Release
+        run: dotnet build LifeDeck.slnx --configuration Release --no-restore
+
+      - name: Run unit and integration tests with coverage
+        run: >-
+          dotnet test LifeDeck.Tests/LifeDeck.Tests.csproj
+          --configuration Release --no-build --no-restore
+          --filter "Category!=Browser"
+          --logger "trx;LogFileName=unit.trx"
+          --results-directory TestResults/Runs/unit-ci
+          --collect "XPlat Code Coverage"
+          -- DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=cobertura
+
+      - name: Publish static application
+        run: >-
+          dotnet publish LifeDeck.csproj
+          --configuration Release --no-restore
+          --output artifacts/publish
+          /p:UseAppHost=false
+
+      - name: Reject private or unintended publish content
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f artifacts/publish/wwwroot/index.html
+          if find artifacts/publish -type f \( \
+              -iname '*.key' -o -iname '*.pem' -o -iname '*.pfx' -o \
+              -iname 'LifeDeck-Backup-*.json' -o -iname '*.trx' -o \
+              -path '*/LifeDeck.Tests/*' -o -path '*/TestResults/*' \) | grep -q .; then
+            echo "Unexpected private or test content found in publish output." >&2
+            exit 1
+          fi
+
+      - name: Upload validation artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: validation-${{ github.run_id }}
+          path: |
+            TestResults/Runs/unit-ci
+            artifacts/publish
+          if-no-files-found: error
+          retention-days: 14
+
+  browser:
+    name: Browser (${{ matrix.browser }})
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: |
+            packages.lock.json
+            LifeDeck.Tests/packages.lock.json
+
+      - name: Restore, build and publish
+        run: |
+          dotnet restore LifeDeck.slnx --locked-mode
+          dotnet build LifeDeck.slnx --configuration Release --no-restore
+          dotnet publish LifeDeck.csproj --configuration Release --no-restore --output artifacts/publish /p:UseAppHost=false
+
+      - name: Install Playwright browser
+        run: pwsh LifeDeck.Tests/bin/Release/net10.0/playwright.ps1 install --with-deps ${{ matrix.browser }}
+
+      - name: Run published application browser tests
+        env:
+          LIFEDECK_BROWSER: ${{ matrix.browser }}
+        run: >-
+          dotnet test LifeDeck.Tests/LifeDeck.Tests.csproj
+          --configuration Release --no-build --no-restore
+          --filter "Category=Browser"
+          --logger "trx;LogFileName=browser-${{ matrix.browser }}.trx"
+          --results-directory TestResults/Runs/browser-${{ matrix.browser }}
+
+      - name: Upload browser results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: browser-${{ matrix.browser }}-${{ github.run_id }}
+          path: TestResults/Runs/browser-${{ matrix.browser }}
+          if-no-files-found: error
+          retention-days: 14
+
+  container:
+    name: Verified production image
+    needs: [validate, browser]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: |
+            packages.lock.json
+            LifeDeck.Tests/packages.lock.json
+
+      - name: Restore and build browser tests
+        run: |
+          dotnet restore LifeDeck.slnx --locked-mode
+          dotnet build LifeDeck.slnx --configuration Release --no-restore
+          mkdir -p TestResults/Runs/container-ci TestResults/Runs/container-image
+
+      - name: Install Chromium
+        run: pwsh LifeDeck.Tests/bin/Release/net10.0/playwright.ps1 install --with-deps chromium
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Build candidate once
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          tags: lifedeck:ci-${{ github.sha }}
+          outputs: type=docker,dest=${{ github.workspace }}/TestResults/Runs/container-image/lifedeck-image.tar
+          build-args: |
+            BUILD_DATE=${{ github.event.repository.updated_at }}
+            VCS_REF=${{ github.sha }}
+            VERSION=sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Load and record candidate identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          image_ref="lifedeck:ci-${GITHUB_SHA}"
+          docker load --input TestResults/Runs/container-image/lifedeck-image.tar
+          docker image inspect "$image_ref" --format '{{.Id}}' > TestResults/Runs/container-image/image-id.txt
+          (cd TestResults/Runs/container-image && sha256sum lifedeck-image.tar > image-archive.sha256)
+          test "$(docker image inspect "$image_ref" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
+          test "$(docker image inspect "$image_ref" --format '{{.Config.User}}')" = "10001:10001"
+
+      - name: Report HIGH and CRITICAL vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          image-ref: lifedeck:ci-${{ github.sha }}
+          version: v0.77.0
+          format: table
+          output: TestResults/Runs/container-ci/trivy-report.txt
+          exit-code: "0"
+          ignore-unfixed: false
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+
+      - name: Scan vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: lifedeck:ci-${{ github.sha }}
+          version: v0.77.0
+          format: table
+          output: TestResults/Runs/container-ci/trivy.txt
+          exit-code: "1"
+          ignore-unfixed: false
+          vuln-type: os,library
+          severity: CRITICAL
+
+      - name: Run hardened container and production checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          container_name="lifedeck-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          network_name="${container_name}-network"
+          docker network create "$network_name" >/dev/null
+          docker run --detach --name "$container_name" \
+            --network "$network_name" \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /data:rw,noexec,nosuid,size=4m,uid=10001,gid=10001 \
+            --tmpfs /config:rw,noexec,nosuid,size=1m,uid=10001,gid=10001 \
+            --tmpfs /tmp:rw,noexec,nosuid,size=4m \
+            --publish 127.0.0.1:18080:8080 \
+            "lifedeck:ci-${GITHUB_SHA}"
+          cleanup() {
+            docker logs "$container_name" > TestResults/Runs/container-ci/container.log 2>&1 || true
+            docker rm --force "$container_name" >/dev/null 2>&1 || true
+            docker network rm "$network_name" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          for attempt in $(seq 1 20); do
+            if curl --fail --silent --connect-timeout 2 --max-time 5 http://127.0.0.1:18080/healthz >/dev/null; then
+              break
+            fi
+            test "$attempt" -lt 20 || { echo "Container did not become healthy." >&2; exit 1; }
+            sleep 1
+          done
+
+          curl --fail --silent --show-error http://127.0.0.1:18080/notebook > /dev/null
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:18080/missing.js)" = "404"
+          curl --silent --dump-header TestResults/Runs/container-ci/root-headers.txt --output /dev/null http://127.0.0.1:18080/
+          curl --silent --dump-header TestResults/Runs/container-ci/error-headers.txt --output /dev/null http://127.0.0.1:18080/missing.js
+          for headers in TestResults/Runs/container-ci/root-headers.txt TestResults/Runs/container-ci/error-headers.txt; do
+            grep -qi '^Content-Security-Policy:' "$headers"
+            grep -qi '^X-Content-Type-Options: nosniff' "$headers"
+            grep -qi '^X-Frame-Options: DENY' "$headers"
+            ! grep -qi '^Server:' "$headers"
+          done
+          grep -qi '^Cache-Control: no-cache' TestResults/Runs/container-ci/root-headers.txt
+          grep -qi '^Cache-Control: no-store' TestResults/Runs/container-ci/error-headers.txt
+
+          fingerprinted="$(docker exec "$container_name" sh -c "find /srv/_framework -maxdepth 1 -type f -name '*.wasm' ! -name '*.br' ! -name '*.gz' | head -n 1")"
+          test -n "$fingerprinted"
+          asset_path="${fingerprinted#/srv}"
+          curl --silent -H 'Accept-Encoding: br' --dump-header TestResults/Runs/container-ci/asset-headers.txt --output /dev/null "http://127.0.0.1:18080${asset_path}"
+          grep -qi '^Cache-Control: public, max-age=31536000, immutable' TestResults/Runs/container-ci/asset-headers.txt
+          grep -qi '^Content-Type: application/wasm' TestResults/Runs/container-ci/asset-headers.txt
+          grep -qi '^Content-Encoding: br' TestResults/Runs/container-ci/asset-headers.txt
+
+          LIFEDECK_BASE_URL=http://127.0.0.1:18080/ \
+          LIFEDECK_BROWSER=chromium \
+            dotnet test LifeDeck.Tests/LifeDeck.Tests.csproj \
+              --configuration Release --no-build --no-restore \
+              --filter "Category=Browser" \
+              --logger "trx;LogFileName=browser-container.trx" \
+              --results-directory TestResults/Runs/container-ci
+
+      - name: Upload container evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: container-${{ github.run_id }}
+          path: TestResults/Runs/container-ci
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Transfer the verified image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: verified-image-${{ github.run_id }}
+          path: TestResults/Runs/container-image
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish-image:
+    name: Publish the verified image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [validate, browser, container]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the verified image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-image-${{ github.run_id }}
+          path: candidate
+
+      - name: Verify and load the exact tested archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd candidate && sha256sum --check image-archive.sha256)
+          docker load --input candidate/lifedeck-image.tar
+          image_ref="lifedeck:ci-${GITHUB_SHA}"
+          test "$(docker image inspect "$image_ref" --format '{{.Id}}')" = "$(cat candidate/image-id.txt)"
+          test "$(docker image inspect "$image_ref" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Sign in to GHCR
+        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push immutable commit tag
+        id: push
+        shell: bash
+        run: |
+          set -euo pipefail
+          local_ref="lifedeck:ci-${GITHUB_SHA}"
+          commit_ref="ghcr.io/hakanberat/lifedeck:sha-${GITHUB_SHA}"
+          docker tag "$local_ref" "$commit_ref"
+          docker push "$commit_ref"
+          digest="$(docker buildx imagetools inspect "$commit_ref" --format '{{.Manifest.Digest}}')"
+          printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest the published digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ghcr.io/hakanberat/lifedeck
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Verify provenance before promotion
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://ghcr.io/hakanberat/lifedeck@${IMAGE_DIGEST}" \
+            --repo hakanberat/LifeDeck \
+            --signer-workflow hakanberat/LifeDeck/.github/workflows/ci.yml \
+            --source-ref refs/heads/main \
+            --source-digest "$GITHUB_SHA" \
+            --deny-self-hosted-runners
+
+      - name: Promote attested digest to main
+        env:
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          local_ref="lifedeck:ci-${GITHUB_SHA}"
+          main_ref="ghcr.io/hakanberat/lifedeck:main"
+          docker tag "$local_ref" "$main_ref"
+          docker push "$main_ref"
+          promoted="$(docker buildx imagetools inspect "$main_ref" --format '{{.Manifest.Digest}}')"
+          test "$promoted" = "$IMAGE_DIGEST"

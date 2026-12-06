@@ -1,0 +1,32 @@
+name: lifedeck-production
+
+services:
+  app:
+    image: ${LIFEDECK_IMAGE:?LIFEDECK_IMAGE must be an immutable digest reference}
+    container_name: lifedeck-production-app
+    ports:
+      - "127.0.0.1:${LIFEDECK_PORT:?LIFEDECK_PORT must be configured}:8080"
+    read_only: true
+    tmpfs:
+      - /data:size=4m,mode=0700,uid=10001,gid=10001
+      - /config:size=1m,mode=0700,uid=10001,gid=10001
+      - /tmp:size=4m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - lifedeck
+
+networks:
+  lifedeck:
+    name: lifedeck-production-network
+    internal: true

@@ -1,0 +1,68 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+:8080 {
+	root * /srv
+	encode zstd gzip
+
+	header {
+		defer
+		-Server
+		Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data:; font-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval' {$LIFEDECK_IMPORT_MAP_HASH}; connect-src 'self' https://api.frankfurter.dev https://api.open-meteo.com https://geocoding-api.open-meteo.com; worker-src 'self'; manifest-src 'self'"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+	}
+
+	@fingerprinted path_regexp fingerprinted `\.[a-z0-9]{10}\.(?:css|dat|js|wasm)$`
+	header @fingerprinted {
+		>Cache-Control "public, max-age=31536000, immutable"
+		match status 2xx
+	}
+
+	@mutable {
+		not path /healthz
+		not path_regexp `\.[a-z0-9]{10}\.(?:css|dat|js|wasm)$`
+	}
+	header @mutable {
+		>Cache-Control "no-cache"
+		match status 2xx
+	}
+
+	route {
+		handle /healthz {
+			header >Cache-Control "no-store"
+			respond "ok\n" 200
+		}
+
+		@asset path_regexp asset (?i)\.[a-z0-9]{1,12}$
+		handle @asset {
+			file_server {
+				precompressed br gzip
+			}
+		}
+
+		try_files {path} /index.html
+		file_server {
+			precompressed br gzip
+		}
+	}
+
+	handle_errors {
+		header {
+			defer
+			-Server
+			Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data:; font-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval' {$LIFEDECK_IMPORT_MAP_HASH}; connect-src 'self' https://api.frankfurter.dev https://api.open-meteo.com https://geocoding-api.open-meteo.com; worker-src 'self'; manifest-src 'self'"
+			X-Content-Type-Options "nosniff"
+			X-Frame-Options "DENY"
+			Referrer-Policy "no-referrer"
+			Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		}
+		header >Cache-Control "no-store"
+		respond "{err.status_code} {err.status_text}\n" {err.status_code}
+	}
+}

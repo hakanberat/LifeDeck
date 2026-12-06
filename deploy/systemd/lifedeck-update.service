@@ -1,0 +1,25 @@
+[Unit]
+Description=Verify and deploy the latest successful LifeDeck image
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+EnvironmentFile=/etc/lifedeck/lifedeck.env
+Environment=GH_CONFIG_DIR=/var/lib/lifedeck-deploy/gh
+ExecStart=/opt/lifedeck/deploy/lifedeck-update.sh /etc/lifedeck/lifedeck.env
+StateDirectory=lifedeck-deploy
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=20min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/lifedeck-deploy /run/docker.sock
+
+[Install]
+WantedBy=multi-user.target

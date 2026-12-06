@@ -1,0 +1,74 @@
+<Project Sdk="Microsoft.NET.Sdk.BlazorWebAssembly">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <Deterministic>true</Deterministic>
+    <OverrideHtmlAssetPlaceholders>true</OverrideHtmlAssetPlaceholders>
+    <ServiceWorkerAssetsManifest>service-worker-assets.js</ServiceWorkerAssetsManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly" Version="10.0.13" />
+    <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly.DevServer" Version="10.0.13" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ServiceWorker Include="wwwroot\service-worker.js"
+                   PublishedContent="wwwroot\service-worker.published.js" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Remove="LifeDeck.Tests\**\*.cs;TestResults\**\*;Coverage\**\*;artifacts\**\*" />
+    <Content Remove="LifeDeck.Tests\**\*;TestResults\**\*;Coverage\**\*;artifacts\**\*" />
+    <EmbeddedResource Remove="LifeDeck.Tests\**\*;TestResults\**\*;Coverage\**\*;artifacts\**\*" />
+    <None Remove="LifeDeck.Tests\**\*;TestResults\**\*;Coverage\**\*;artifacts\**\*" />
+  </ItemGroup>
+
+  <UsingTask TaskName="ComputeLifeDeckImportMapHash"
+             TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <IndexPath ParameterType="System.String" Required="true" />
+      <HashValue ParameterType="System.String" Output="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Security.Cryptography" />
+      <Using Namespace="System.Text" />
+      <Using Namespace="System.Text.RegularExpressions" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        var html = File.ReadAllText(IndexPath);
+        var match = Regex.Match(
+            html,
+            "<script\\s+type=[\"']importmap[\"'][^>]*>(.*?)</script>",
+            RegexOptions.IgnoreCase | RegexOptions.Singleline);
+
+        if (!match.Success || string.IsNullOrWhiteSpace(match.Groups[1].Value))
+            throw new InvalidDataException("Published import map was not generated.");
+
+        var content = match.Groups[1].Value
+            .Replace("\r\n", "\n")
+            .Replace("\r", "\n");
+        using (var sha256 = SHA256.Create())
+        {
+            HashValue = Convert.ToBase64String(
+                sha256.ComputeHash(Encoding.UTF8.GetBytes(content)));
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="WriteLifeDeckImportMapHash" AfterTargets="Publish">
+    <ComputeLifeDeckImportMapHash IndexPath="$(PublishDir)wwwroot/index.html">
+      <Output TaskParameter="HashValue" PropertyName="LifeDeckImportMapHash" />
+    </ComputeLifeDeckImportMapHash>
+    <WriteLinesToFile File="$(PublishDir)lifedeck-csp-hash.txt"
+                      Lines="&apos;sha256-$(LifeDeckImportMapHash)&apos;"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+  </Target>
+</Project>
